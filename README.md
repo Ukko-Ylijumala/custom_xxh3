@@ -322,6 +322,15 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## Version History
 
+- 0.4.5: Fixes from an audit, and faster integer keys of 17-32 bytes
+    - `QuickXxh3Hasher`: an empty write with exactly 32 bytes written no longer panics in builds with overflow
+      checks, e.g. on a map key such as `(a 31-char str, "")`
+    - Seeded hashers apply the seed past 240 bytes with every xxhash-rust 0.8 release checked; built against
+      0.8.15 they hashed long inputs unseeded. Hashes built against 0.8.19 or later are unchanged
+    - `with_secret_and_seed()` and `change_seed()` document that seed `1 << 63` does not affect inputs of 0 and
+      4-16 bytes
+    - Integer writes go straight into `QuickXxh3Hasher`'s registers: a `HashMap` keyed by `(u64, u64, u64)` takes
+      ~60% less time per operation, same hashes
 - 0.4.4: Faster hashing of 17-32 byte inputs, and benchmarks
     - `QuickXxh3Hasher` keeps inputs of up to 32 bytes in registers (was 16): ~4x faster for values of 17-32 bytes,
       e.g. a few integer fields, ~25% for strings of 16-31 chars, same hashes. Strings past 32 chars ~3-10% slower
