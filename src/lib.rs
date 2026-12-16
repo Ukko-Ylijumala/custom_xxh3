@@ -67,10 +67,17 @@ impl Display for Xxh3Error {
 
 impl Error for Xxh3Error {}
 
-/// Build a new [Xxh3] hasher with a given seed and Xxh3 default secret.
+/**
+Build a new [Xxh3] hasher with a given seed and Xxh3 default secret.
+
+By [Xxh3::with_seed], which derives the secret for long inputs from the
+seed in each xxhash-rust release checked (0.8.15, 0.8.19, 0.8.21). The
+hasher of `Xxh3Builder::with_seed()` ignored the seed past 240 bytes in
+0.8.15.
+*/
 #[inline]
 fn build_xxh3_with_seed(seed: u64) -> Xxh3 {
-    Xxh3Builder::new().with_seed(seed).build()
+    Xxh3::with_seed(seed)
 }
 
 /// Build a new [Xxh3] hasher with a given secret (`seed = 0` in this case).
@@ -200,8 +207,14 @@ impl CustomXxh3Hasher {
         })
     }
 
-    /// Build a Xxh3 hasher with a custom secret and seed. Both of them
-    /// affect the hash of every input, short or long.
+    /**
+    Build a Xxh3 hasher with a custom secret and seed. Both of them affect
+    the hash of every input, short or long, with one exception: the seed
+    `1 << 63` leaves inputs of 0 and of 4 to 16 bytes hashing as with seed 0.
+    Xxh3 reads the secret there as the xor of two adjacent words, which the
+    seed is added to and subtracted from, and for this one seed both only
+    flip the top bit.
+    */
     pub fn with_secret_and_seed(secret: &[u8], seed: u64) -> Result<Self, Xxh3Error> {
         let secret: [u8; XXH3_SECRET_SIZE] = validate_secret_size(secret)?;
         Ok(Self {
@@ -233,9 +246,13 @@ impl CustomXxh3Hasher {
         state
     }
 
-    /// Change the seed value used by this hasher.
-    ///
-    /// NOTE: all current state **will** be lost.
+    /**
+    Change the seed value used by this hasher. With a secret other than
+    Xxh3's default, the seed goes in as in [CustomXxh3Hasher::with_secret_and_seed],
+    with the exception named there.
+
+    NOTE: all current state **will** be lost.
+    */
     pub fn change_seed(&mut self, seed: u64) {
         if self.secret().is_some() {
             *self = Self::with_secret_and_seed(self.secret().unwrap(), seed).unwrap();
@@ -441,6 +458,10 @@ impl<const SEEDED: bool> QuickXxh3Hasher<SEEDED> {
     /// Write `bytes` as the input grows past 16 bytes: to `small_hi` up to 32, then on to `buf`.
     #[inline]
     fn write_long(&mut self, bytes: &[u8]) {
+        // nothing to add, and at 32 bytes the place to shift to is past the registers
+        if bytes.is_empty() {
+            return;
+        }
         let end: usize = self.len + bytes.len();
         if let Some(hasher) = &mut self.spill {
             hasher.write(bytes);
@@ -1274,6 +1295,68 @@ mod tests {
             || QuickXxh3Hasher::with_seed(42),
             || CustomXxh3Hasher::with_seed(42),
         );
+    }
+
+    /// An empty write changes nothing, wherever the input stands: registers, buffer or spilled.
+    #[test]
+    fn test_empty_write_at_any_length() {
+        let data: Vec<u8> = test_input(QUICK_BUF_SIZE + 32);
+        for len in 0..data.len() {
+            let input: &[u8] = &data[..len];
+            let mut quick: QuickXxh3Hasher = QuickXxh3Hasher::default();
+            quick.write(input);
+            quick.write(&[]);
+            assert_eq!(quick.finish(), hash_bytes(input), "{len} bytes");
+
+            let mut seeded: QuickXxh3Hasher<true> = QuickXxh3Hasher::with_seed(42);
+            seeded.write(input);
+            seeded.write(&[]);
+            assert_eq!(
+                seeded.finish(),
+                xxh3_64_with_seed(input, 42),
+                "seeded, {len} bytes"
+            );
+        }
+        // 31 chars and the 0xff that ends a str, then the empty str's write
+        let key: (&str, &str) = ("0123456789012345678901234567890", "");
+        let mut map: Xxh3HashMap<(&str, &str), u32> = Xxh3HashMap::default();
+        map.insert(key, 1);
+        assert_eq!(map.get(&key), Some(&1));
+    }
+
+    /// The seed counts past 240 bytes too, streaming and spilled, whatever xxhash-rust is built.
+    #[test]
+    fn test_seed_applies_to_long_inputs() {
+        for len in [241, 256, 1000, 5000] {
+            let input: Vec<u8> = test_input(len);
+            let expected: u64 = xxh3_64_with_seed(&input, 42);
+            assert_ne!(expected, xxh3_64(&input), "{len} bytes");
+            assert_eq!(
+                digest(CustomXxh3Hasher::with_seed(42), &input),
+                expected,
+                "streaming, {len} bytes"
+            );
+            let mut reseeded: CustomXxh3Hasher = CustomXxh3Hasher::new_xxh3_defaults();
+            reseeded.change_seed(42);
+            assert_eq!(digest(reseeded, &input), expected, "reseeded, {len} bytes");
+            let mut quick: QuickXxh3Hasher<true> = QuickXxh3Hasher::with_seed(42);
+            quick.write(&input);
+            assert_eq!(quick.finish(), expected, "quick, {len} bytes");
+        }
+    }
+
+    /// The one seed the docs of `with_secret_and_seed()` except, and only where they say.
+    #[test]
+    fn test_top_bit_seed_exception() {
+        let unseeded = || -> CustomXxh3Hasher { CustomXxh3Hasher::with_secret(&TEST_SECRET).unwrap() };
+        let seeded = || -> CustomXxh3Hasher {
+            CustomXxh3Hasher::with_secret_and_seed(&TEST_SECRET, 1 << 63).unwrap()
+        };
+        for len in 0..=300 {
+            let input: Vec<u8> = test_input(len);
+            let same: bool = digest(seeded(), &input) == digest(unseeded(), &input);
+            assert_eq!(same, len == 0 || (4..=16).contains(&len), "{len} bytes");
+        }
     }
 
     #[test]
