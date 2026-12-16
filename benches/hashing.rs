@@ -188,6 +188,15 @@ fn hashmap(c: &mut Criterion) {
     let long: Vec<String> = rng.strings(VALUES, 60, 150);
 
     hashmap_group(c, "u64", &ints);
+    // 24 bytes: past the 16 that write() takes inline, within the registers' 32
+    hashmap_group(
+        c,
+        "u64_u64_u64",
+        &ints[..VALUES]
+            .iter()
+            .map(|&i: &u64| (i, i.rotate_left(17), i.rotate_left(41)))
+            .collect::<Vec<(u64, u64, u64)>>(),
+    );
     hashmap_group(
         c,
         "str_5-50",

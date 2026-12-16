@@ -201,6 +201,10 @@ group of them with e.g. `cargo bench -- per_value` or `cargo bench -- hashmap/u6
 core, e.g. with `taskset -c 2 cargo bench`, steadies the numbers, and Criterion reports how each one changed
 since the previous run.
 
+Long inputs go through xxhash-rust's stripe kernel, which is picked at compile time: SSE2 in a default x86-64
+build. A binary that hashes large streams gains from `-C target-cpu=native` or `-C target-feature=+avx2`
+(measured on Zen 2: 4 KiB one-shot 170 -> 90 ns, 1 KiB 47 -> 30 ns).
+
 ## Optional Features
 
 ### Size Tracking

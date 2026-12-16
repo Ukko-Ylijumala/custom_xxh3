@@ -29,10 +29,7 @@ use xxhash_rust::{
 };
 
 #[cfg(feature = "size_of")]
-use {
-    size_of::{Context, SizeOf},
-    std::mem::size_of,
-};
+use size_of::{Context, SizeOf};
 
 const XXH3_SECRET_SIZE: usize = 192;
 const XXH3_SECRET_SEED: u64 = 0xDEAD_BEEF_FEED_F00D;
@@ -482,6 +479,26 @@ impl<const SEEDED: bool> QuickXxh3Hasher<SEEDED> {
         }
     }
 
+    /**
+    Append an integer of `size` bytes, given as `value` with its bytes in
+    input order from the low end, straight into the registers while it fits
+    in them. Through `write()` an integer that ends past 16 bytes goes by
+    way of `write_long()`, out of line, and the hash of a few integer fields
+    no longer folds.
+    */
+    #[inline(always)]
+    fn write_int(&mut self, value: u128, size: usize) {
+        let end: usize = self.len + size;
+        if end <= QUICK_SMALL_SIZE && self.spill.is_none() {
+            let (lo, hi): (u128, u128) = shl256(value, 0, self.len * 8);
+            self.small |= lo;
+            self.small_hi |= hi;
+            self.len = end;
+        } else {
+            self.write_long(&value.to_le_bytes()[..size]);
+        }
+    }
+
     /// Move the input so far over to a streaming hasher, and continue there.
     #[cold]
     fn spill(&mut self, bytes: &[u8]) {
@@ -540,6 +557,32 @@ impl<const SEEDED: bool> Hasher for QuickXxh3Hasher<SEEDED> {
         } else {
             self.write(&[i]);
         }
+    }
+
+    /// The integers go into the registers as they are; see `write_int()`.
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.write_int(i.to_le() as u128, size_of::<u16>());
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_int(i.to_le() as u128, size_of::<u32>());
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.write_int(i.to_le() as u128, size_of::<u64>());
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.write_int(i.to_le(), size_of::<u128>());
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_int(i.to_le() as u128, size_of::<usize>());
     }
 
     /**
@@ -1357,6 +1400,49 @@ mod tests {
             let same: bool = digest(seeded(), &input) == digest(unseeded(), &input);
             assert_eq!(same, len == 0 || (4..=16).contains(&len), "{len} bytes");
         }
+    }
+
+    /// One integer write of each width, after `before` bytes, against the same bytes by `write()`.
+    fn check_integer_writes<const SEEDED: bool>(new: impl Fn() -> QuickXxh3Hasher<SEEDED>) {
+        let data: Vec<u8> = test_input(QUICK_BUF_SIZE + 32);
+        let value: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        for before in 0..data.len() {
+            let check = |name: &str, write: &dyn Fn(&mut QuickXxh3Hasher<SEEDED>), bytes: &[u8]| {
+                let mut expected: QuickXxh3Hasher<SEEDED> = new();
+                expected.write(&data[..before]);
+                expected.write(bytes);
+                expected.write(&data[..3]);
+
+                let mut quick: QuickXxh3Hasher<SEEDED> = new();
+                quick.write(&data[..before]);
+                write(&mut quick);
+                quick.write(&data[..3]);
+                assert_eq!(
+                    quick.finish(),
+                    expected.finish(),
+                    "seeded: {SEEDED}, {name} after {before} bytes"
+                );
+            };
+            check("u16", &|h| h.write_u16(value as u16), &(value as u16).to_ne_bytes());
+            check("u32", &|h| h.write_u32(value as u32), &(value as u32).to_ne_bytes());
+            check("u64", &|h| h.write_u64(value as u64), &(value as u64).to_ne_bytes());
+            check("u128", &|h| h.write_u128(value), &value.to_ne_bytes());
+            check("usize", &|h| h.write_usize(value as usize), &(value as usize).to_ne_bytes());
+            check("i64", &|h| h.write_i64(value as i64), &(value as i64).to_ne_bytes());
+        }
+    }
+
+    #[test]
+    fn test_integer_writes_match_their_bytes() {
+        check_integer_writes(QuickXxh3Hasher::new);
+        check_integer_writes(|| QuickXxh3Hasher::with_seed(42));
+        // a key of a few integers, as a map hashes it
+        let key: (u64, u64, u32) = (1, u64::MAX, 7);
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend(key.0.to_ne_bytes());
+        bytes.extend(key.1.to_ne_bytes());
+        bytes.extend(key.2.to_ne_bytes());
+        assert_eq!(hash_item(&key), hash_bytes(&bytes));
     }
 
     #[test]
